@@ -78,6 +78,12 @@ import {
   WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
 } from "./VcsProcess.ts";
 import { makeWorktreeCheckoutCache } from "./worktreeCheckoutCache.ts";
+import {
+  addColocatedJjWorkspace,
+  colocatedJjMainRoot,
+  forgetStaleJjWorkspaces,
+  supportsJjColocate,
+} from "./colocatedJj.ts";
 import { removeLinkedWorktree, WORKTREE_REMOVE_TIMEOUT_MS } from "./worktreeRemoval.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
 import {
@@ -2177,6 +2183,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   // and would pick the same folder, which the loser's failed checkout then deletes.
   const worktreeCreationLocks = yield* KeyedLock.make<string>();
   const withWorktreeCreationLock = worktreeCreationLocks.withLock;
+  // Serializes jj workspace name allocation and creation per repository so concurrent
+  // launches sharing a folder basename (such as TaskFolders checkouts) never pick the same name.
+  const jjWorkspaceLocks = yield* KeyedLock.make<string>();
   // Pulls from one checkout share FETCH_HEAD, so concurrent ones (several projects in
   // subfolders of one repository) fail with "Cannot fast-forward to multiple branches".
   const withPullLock = makeRepositoryLock();
@@ -10927,6 +10936,33 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     used: Deferred.makeUnsafe<void>(),
   });
   const earlyWorktrees = new Map<string, ReturnType<typeof makeEarlyWorktree>>();
+  const jjColocateSupportCache = new Map<string, boolean>();
+  const withJjServices = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    effect.pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, commandSpawner),
+      Effect.provideService(HostProcess.Platform, hostPlatform),
+    );
+  const resolveColocatedJj = Effect.fnUntraced(function* (commonDir: string | null) {
+    const mainRoot = yield* colocatedJjMainRoot(commonDir).pipe(withJjServices);
+    return mainRoot !== null &&
+      (yield* supportsJjColocate(jjColocateSupportCache).pipe(withJjServices))
+      ? mainRoot
+      : null;
+  });
+  const forgetStaleJjPaths = Effect.fnUntraced(function* (
+    cwd: string,
+    targets: ReadonlyArray<string>,
+  ) {
+    const mainRoot = yield* colocatedJjMainRoot(
+      yield* readGitCommonDir(cwd).pipe(Effect.orElseSucceed(() => null)),
+    ).pipe(withJjServices);
+    if (mainRoot === null) return;
+    for (const pruneTarget of new Set(targets.map((target) => path.resolve(cwd, target)))) {
+      yield* forgetStaleJjWorkspaces(mainRoot, pruneTarget).pipe(withJjServices);
+    }
+  });
 
   const createWorktree = Effect.fn("createWorktree")(function* (
     input: VcsCreateWorktreeInput,
@@ -10991,7 +11027,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const newRefName = input.newRefName;
     // Read sparse patterns before the branch exists so a missing pattern file leaves nothing behind.
     // Older Git still creates worktrees normally, but cannot prove ownership for cancellation.
-    const { rawWorktreePath, sparsePatterns, addHelp } = yield* Effect.all(
+    // Resolve once before concurrent lookups so `--git-common-dir` is never spawned twice.
+    const commonDir = yield* resolveCommonDir;
+    const { rawWorktreePath, sparsePatterns, addHelp, colocatedJjMainRoot } = yield* Effect.all(
       {
         rawWorktreePath: resolveWorktreePath,
         sparsePatterns: readWorktreeSparsePatterns(input.cwd, input.refName),
@@ -11003,11 +11041,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               { allowNonZeroExit: true },
             )
           : Effect.succeed(null),
+        colocatedJjMainRoot: resolveColocatedJj(commonDir),
       },
       { concurrency: "unbounded" },
     );
+    // Git sparse-checkout deletes excluded files from disk, which jj would snapshot as deletions.
+    const useColocatedJj = colocatedJjMainRoot !== null && sparsePatterns === null;
     const lockReason =
-      addHelp && `${addHelp.stdout}\n${addHelp.stderr}`.includes("--reason")
+      !useColocatedJj && addHelp && `${addHelp.stdout}\n${addHelp.stderr}`.includes("--reason")
         ? `t3-create-${yield* random.uuidV4()}`
         : undefined;
 
@@ -11039,14 +11080,23 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       { concurrency: "unbounded" },
     );
     const checkoutWorkers = configuredCheckoutWorkers ?? defaultCheckoutWorkers(hostPlatform);
-    // The cache clones a full checkout, so a sparse worktree uses Git's own checkout.
+    // The cache clones a full checkout, so a sparse or colocated jj worktree bypasses it.
     const fastCheckout =
-      checkoutCache !== undefined && options?.fastCheckout === true && sparsePatterns === null;
+      !useColocatedJj &&
+      checkoutCache !== undefined &&
+      options?.fastCheckout === true &&
+      sparsePatterns === null;
     const cacheGeneration = fastCheckout ? yield* checkoutCache.currentGeneration : 0;
     // Each is set inside the uninterruptible step it records: a pending cancel surfaces as it ends,
     // so the cleanup below never deletes a branch this call did not create.
     let createdBranch = false;
     let claimed = false;
+    let pendingJj: {
+      readonly mainRepoRoot: string;
+      readonly worktreePath: string;
+      readonly existedBeforeAdd: boolean;
+      added: boolean;
+    } | null = null;
     const onWorktreeClaimed = progress?.onWorktreeClaimed;
     const { worktreePath, cloned } = yield* withWorktreeCreationLock(
       `${yield* resolveCommonDir}\0${targetBranch}`,
@@ -11080,6 +11130,103 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ) {
             worktreePath = `${basePath}-${suffix}`;
           }
+        }
+        if (useColocatedJj) {
+          let checkoutBranch: string | null = null;
+          let commitSha: string;
+          if (newRefName) {
+            checkoutBranch = newRefName;
+            commitSha = (yield* resolveCommit({
+              cwd: input.cwd,
+              revision: `refs/heads/${newRefName}`,
+            })).commitSha;
+          } else {
+            let localBranch: string | null = null;
+            if (input.refName === "-") {
+              const prevRef = yield* runGitStdout(
+                "GitVcsDriver.createWorktree.previousRef",
+                input.cwd,
+                ["rev-parse", "--symbolic-full-name", "--verify", "@{-1}"],
+              ).pipe(
+                Effect.map((stdout) => stdout.trim()),
+                Effect.orElseSucceed(() => ""),
+              );
+              if (prevRef.startsWith("refs/heads/")) {
+                localBranch = prevRef.slice("refs/heads/".length);
+              }
+            } else if (yield* branchExists(input.cwd, input.refName)) {
+              localBranch = input.refName;
+            }
+            if (localBranch !== null) {
+              const held = yield* readBranchWorktree(input.cwd, localBranch);
+              if (held) {
+                return yield* new GitCommandError({
+                  operation: "GitVcsDriver.createWorktree",
+                  command: "git worktree add",
+                  cwd: input.cwd,
+                  detail: `fatal: '${localBranch}' is already used by worktree at '${held}'`,
+                });
+              }
+              checkoutBranch = localBranch;
+              commitSha = (yield* resolveCommit({
+                cwd: input.cwd,
+                revision: `refs/heads/${localBranch}`,
+              })).commitSha;
+            } else {
+              const revision =
+                input.refName === "-"
+                  ? "@{-1}"
+                  : yield* qualifyBranchName(input.cwd, input.refName);
+              commitSha = revision.startsWith(":")
+                ? (yield* runGitStdout("GitVcsDriver.resolveCommit", input.cwd, [
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    revision,
+                  ])).trim()
+                : (yield* resolveCommit({ cwd: input.cwd, revision })).commitSha;
+            }
+          }
+          yield* jjWorkspaceLocks.withLock(
+            colocatedJjMainRoot,
+            Effect.gen(function* () {
+              const existedBeforeAdd = yield* fileSystem
+                .exists(worktreePath)
+                .pipe(Effect.orElseSucceed(() => true));
+              pendingJj = {
+                mainRepoRoot: colocatedJjMainRoot,
+                worktreePath,
+                existedBeforeAdd,
+                added: false,
+              };
+              yield* addColocatedJjWorkspace({
+                cwd: input.cwd,
+                mainRepoRoot: colocatedJjMainRoot,
+                worktreePath,
+                commitSha,
+              }).pipe(withJjServices);
+              pendingJj.added = true;
+            }),
+          );
+          if (checkoutBranch !== null) {
+            yield* runGit("GitVcsDriver.createWorktree.attachBranch", worktreePath, [
+              "symbolic-ref",
+              "HEAD",
+              `refs/heads/${checkoutBranch}`,
+            ]);
+          }
+          if (onWorktreeClaimed) {
+            yield* Effect.uninterruptible(
+              onWorktreeClaimed(worktreePath).pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    claimed = true;
+                  }),
+                ),
+              ),
+            );
+          }
+          return { worktreePath, cloned: null };
         }
         const early = input.path == null ? earlyWorktrees.get(input.cwd) : undefined;
         if (early && newRefName) {
@@ -11201,26 +11348,57 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         );
         return { worktreePath, cloned };
       }).pipe(
-        Effect.onError((cause) =>
-          newRefName && createdBranch && !claimed
-            ? // A failed hook keeps its worktree, as Git does; only a cancel abandons it.
-              (Cause.hasInterrupts(cause)
-                ? lockReason
-                  ? releaseWorktreeRegistration(input.cwd, resolveCommonDir, lockReason, true)
+        Effect.onError((cause) => {
+          const rollbackJjWorkspace =
+            pendingJj !== null && !claimed
+              ? Effect.gen(function* () {
+                  const ws = pendingJj!;
+                  const removed =
+                    ws.added || !ws.existedBeforeAdd
+                      ? yield* removeWorktree({
+                          cwd: input.cwd,
+                          path: ws.worktreePath,
+                          force: true,
+                        }).pipe(
+                          Effect.as(true),
+                          Effect.orElseSucceed(() => false),
+                        )
+                      : false;
+                  if (!ws.existedBeforeAdd) {
+                    yield* fileSystem
+                      .remove(ws.worktreePath, { recursive: true, force: true })
+                      .pipe(Effect.ignore);
+                  }
+                  if (!removed) {
+                    yield* forgetStaleJjWorkspaces(ws.mainRepoRoot, ws.worktreePath).pipe(
+                      withJjServices,
+                    );
+                  }
+                })
+              : Effect.void;
+          const rollbackGit =
+            newRefName && createdBranch && !claimed
+              ? // A failed hook keeps its worktree, as Git does; only a cancel abandons it.
+                (Cause.hasInterrupts(cause)
+                  ? lockReason
+                    ? releaseWorktreeRegistration(input.cwd, resolveCommonDir, lockReason, true)
+                    : Effect.void
                   : Effect.void
-                : Effect.void
-              ).pipe(
-                Effect.andThen(
-                  deleteLocalBranch({ cwd: input.cwd, refName: newRefName, force: true }),
-                ),
-                Effect.catch((cause) =>
-                  Effect.logWarning("could not clean up a failed worktree or its branch", {
-                    cause,
-                  }),
-                ),
-              )
-            : Effect.void,
-        ),
+                ).pipe(
+                  Effect.andThen(
+                    deleteLocalBranch({ cwd: input.cwd, refName: newRefName, force: true }),
+                  ),
+                )
+              : Effect.void;
+          return rollbackJjWorkspace.pipe(
+            Effect.andThen(rollbackGit),
+            Effect.catch((cleanupCause) =>
+              Effect.logWarning("could not clean up a failed worktree or its branch", {
+                cause: cleanupCause,
+              }),
+            ),
+          );
+        }),
         Effect.onExit(() =>
           lockReason
             ? releaseWorktreeRegistration(input.cwd, resolveCommonDir, lockReason, false).pipe(
@@ -11287,6 +11465,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const createWorktreeAhead = Effect.fn("createWorktreeAhead")(
     function* (input: VcsCreateWorktreeInput, options?: GitVcsDriver.CreateWorktreeOptions) {
       const { cwd } = input;
+      // Moving a colocated jj workspace with `git worktree move` breaks jj's recorded root and name.
+      if (
+        (yield* resolveColocatedJj(
+          yield* readGitCommonDir(cwd).pipe(Effect.orElseSucceed(() => null)),
+        )) !== null
+      ) {
+        return yield* new GitCommandError({
+          operation: "GitVcsDriver.createWorktree",
+          command: "git worktree add",
+          cwd,
+          detail: "Early worktree creation is skipped for colocated jj repositories.",
+        });
+      }
       const { commitSha } =
         (input.startFromOrigin ? yield* fetchWorktreeBaseCommit(input) : null) ??
         (yield* resolveCommit({ cwd, revision: input.refName }));
@@ -11929,7 +12120,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const alreadyGone =
       isMissingWorktreeStderr(result.stderr) &&
       !(yield* fileSystem.exists(target).pipe(Effect.orElseSucceed(() => false)));
-    if (alreadyGone) return;
+    if (alreadyGone) {
+      yield* forgetStaleJjPaths(input.cwd, [target]);
+      return;
+    }
     yield* Effect.logWarning(
       `GitVcsDriver.removeWorktree: git worktree remove exited with code ${result.exitCode} for ${input.path} (stderr length ${result.stderr.length}).`,
     );
@@ -12000,6 +12194,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const held =
       input.branch === undefined ? null : yield* readBranchWorktree(input.cwd, input.branch);
     if (held) yield* forget(held);
+    yield* forgetStaleJjPaths(input.cwd, held ? [target, held] : [target]);
   });
 
   const deleteLocalBranch: GitVcsDriver.GitVcsDriver["Service"]["deleteLocalBranch"] = Effect.fn(
