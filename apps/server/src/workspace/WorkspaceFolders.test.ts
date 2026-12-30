@@ -840,4 +840,296 @@ it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
       }).pipe(Effect.provide(layerFor({ workspaceRoot: ctx, trackedFolders })));
     }),
   );
+
+  it.effect(
+    "grants canonical shared Git metadata in vcsRoots for linked worktrees and rejects tampered pointers",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tmp = yield* makeTempDir;
+        const main = path.join(tmp, "main");
+        const mainGit = path.join(main, ".git");
+        const otherGit = path.join(tmp, "other", ".git");
+        const wt = path.join(tmp, "wt");
+        const tampered = path.join(tmp, "tampered");
+        const viaLink = path.join(tmp, "via-link");
+
+        for (const dir of [
+          path.join(mainGit, "objects"),
+          path.join(mainGit, "worktrees", "wt"),
+          path.join(otherGit, "objects"),
+          wt,
+          tampered,
+          viaLink,
+        ]) {
+          yield* fileSystem.makeDirectory(dir, { recursive: true });
+        }
+        yield* fileSystem.writeFileString(path.join(mainGit, "HEAD"), "ref: refs/heads/main\n");
+        yield* fileSystem.writeFileString(path.join(otherGit, "HEAD"), "ref: refs/heads/main\n");
+        yield* fileSystem.writeFileString(
+          path.join(wt, ".git"),
+          "gitdir: ../main/.git/worktrees/wt\n",
+        );
+        yield* fileSystem.writeFileString(path.join(tampered, ".git"), "gitdir: ../other/.git\n");
+        // A symlink inside a writable checkout must return the canonical anchor Git dir, never the symlink path.
+        yield* fileSystem.symlink(mainGit, path.join(viaLink, "git-link"));
+        yield* fileSystem.writeFileString(
+          path.join(viaLink, ".git"),
+          "gitdir: ./git-link/worktrees/wt\n",
+        );
+
+        yield* Effect.gen(function* () {
+          const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
+          assert.deepEqual(yield* workspaceFolders.forThread({ projectId, worktreePath: null }), {
+            folders: [],
+            extraRoots: [],
+          });
+          assert.deepEqual(yield* workspaceFolders.forThread({ projectId, worktreePath: wt }), {
+            folders: [],
+            extraRoots: [],
+            vcsRoots: [mainGit],
+          });
+          assert.deepEqual(
+            yield* workspaceFolders.forThread({ projectId, worktreePath: viaLink }),
+            { folders: [], extraRoots: [], vcsRoots: [mainGit] },
+          );
+          assert.deepEqual(
+            yield* workspaceFolders.forThread({ projectId, worktreePath: tampered }),
+            { folders: [], extraRoots: [] },
+          );
+        }).pipe(Effect.provide(layerFor({ workspaceRoot: main, trackedFolders: [] })));
+      }),
+  );
+
+  it.effect(
+    "rejects a symlink planted inside a linked anchor's writable worktrees admin directory",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tmp = yield* makeTempDir;
+        const mainGit = path.join(tmp, "main", ".git");
+        const otherGit = path.join(tmp, "other", ".git");
+        const linkedAnchor = path.join(tmp, "linked-anchor");
+        const linkedWt = path.join(tmp, "linked-wt");
+
+        for (const dir of [
+          path.join(mainGit, "objects"),
+          path.join(mainGit, "worktrees"),
+          path.join(otherGit, "objects"),
+          linkedAnchor,
+          linkedWt,
+        ]) {
+          yield* fileSystem.makeDirectory(dir, { recursive: true });
+        }
+        yield* fileSystem.writeFileString(path.join(mainGit, "HEAD"), "ref: refs/heads/main\n");
+        yield* fileSystem.writeFileString(path.join(otherGit, "HEAD"), "ref: refs/heads/main\n");
+        yield* fileSystem.symlink(otherGit, path.join(mainGit, "worktrees", "linked-anchor"));
+        yield* fileSystem.writeFileString(
+          path.join(linkedAnchor, ".git"),
+          "gitdir: ../main/.git/worktrees/linked-anchor\n",
+        );
+        yield* fileSystem.writeFileString(path.join(linkedWt, ".git"), "gitdir: ../other/.git\n");
+
+        yield* Effect.gen(function* () {
+          const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
+          assert.deepEqual(
+            yield* workspaceFolders.forThread({ projectId, worktreePath: linkedWt }),
+            { folders: [], extraRoots: [] },
+          );
+        }).pipe(Effect.provide(layerFor({ workspaceRoot: linkedAnchor, trackedFolders: [] })));
+      }),
+  );
+
+  it.effect(
+    "resolves a standalone separate-git-dir repository stored under a folder named worktrees",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tmp = yield* makeTempDir;
+        const sepGit = path.join(tmp, "worktrees", "repo");
+        const sepProject = path.join(tmp, "sep-project");
+        const sepWt = path.join(tmp, "sep-wt");
+
+        for (const dir of [
+          path.join(sepGit, "objects"),
+          path.join(sepGit, "worktrees", "sep-wt"),
+          sepProject,
+          sepWt,
+        ]) {
+          yield* fileSystem.makeDirectory(dir, { recursive: true });
+        }
+        yield* fileSystem.writeFileString(path.join(sepGit, "HEAD"), "ref: refs/heads/main\n");
+        yield* fileSystem.writeFileString(path.join(sepProject, ".git"), `gitdir: ${sepGit}\n`);
+        yield* fileSystem.writeFileString(
+          path.join(sepWt, ".git"),
+          `gitdir: ${path.join(sepGit, "worktrees", "sep-wt")}\n`,
+        );
+
+        yield* Effect.gen(function* () {
+          const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
+          assert.deepEqual(yield* workspaceFolders.forThread({ projectId, worktreePath: sepWt }), {
+            folders: [],
+            extraRoots: [],
+            vcsRoots: [sepGit],
+          });
+        }).pipe(Effect.provide(layerFor({ workspaceRoot: sepProject, trackedFolders: [] })));
+      }),
+  );
+
+  it.effect(
+    "fails closed instead of authorizing an outer repository when a nested repo's .git/HEAD is removed",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tmp = yield* makeTempDir;
+        const outer = path.join(tmp, "outer");
+        const outerGit = path.join(outer, ".git");
+        const nested = path.join(outer, "nested");
+        const nestedGit = path.join(nested, ".git");
+        const nestedWt = path.join(tmp, "nested-wt");
+
+        for (const dir of [
+          path.join(outerGit, "objects"),
+          path.join(nestedGit, "objects"),
+          path.join(nestedGit, "worktrees", "nested-wt"),
+          nestedWt,
+        ]) {
+          yield* fileSystem.makeDirectory(dir, { recursive: true });
+        }
+        yield* fileSystem.writeFileString(path.join(outerGit, "HEAD"), "ref: refs/heads/main\n");
+        yield* fileSystem.writeFileString(path.join(nestedGit, "HEAD"), "ref: refs/heads/main\n");
+        yield* fileSystem.writeFileString(
+          path.join(nestedWt, ".git"),
+          `gitdir: ${path.join(nestedGit, "worktrees", "nested-wt")}\n`,
+        );
+
+        yield* Effect.gen(function* () {
+          const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
+          assert.deepEqual(
+            yield* workspaceFolders.forThread({ projectId, worktreePath: nestedWt }),
+            { folders: [], extraRoots: [], vcsRoots: [nestedGit] },
+          );
+          yield* fileSystem.remove(path.join(nestedGit, "HEAD"));
+          yield* fileSystem.writeFileString(path.join(nestedWt, ".git"), `gitdir: ${outerGit}\n`);
+          assert.deepEqual(
+            yield* workspaceFolders.forThread({ projectId, worktreePath: nestedWt }),
+            { folders: [], extraRoots: [] },
+          );
+        }).pipe(Effect.provide(layerFor({ workspaceRoot: nested, trackedFolders: [] })));
+      }),
+  );
+
+  it.effect(
+    "fails closed when a missing project anchor sits below an enclosing Git repository",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tmp = yield* makeTempDir;
+        const outer = path.join(tmp, "outer");
+        const outerGit = path.join(outer, ".git");
+        const missingAnchor = path.join(outer, "removed-project");
+        const wt = path.join(tmp, "wt");
+
+        for (const dir of [path.join(outerGit, "objects"), wt]) {
+          yield* fileSystem.makeDirectory(dir, { recursive: true });
+        }
+        yield* fileSystem.writeFileString(path.join(outerGit, "HEAD"), "ref: refs/heads/main\n");
+        yield* fileSystem.writeFileString(path.join(wt, ".git"), `gitdir: ${outerGit}\n`);
+
+        yield* Effect.gen(function* () {
+          const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
+          assert.deepEqual(yield* workspaceFolders.forThread({ projectId, worktreePath: wt }), {
+            folders: [],
+            extraRoots: [],
+          });
+        }).pipe(Effect.provide(layerFor({ workspaceRoot: missingAnchor, trackedFolders: [] })));
+      }),
+  );
+
+  it.effect(
+    "grants task-folder shared Git metadata for recorded worktrees and excludes unrecorded checkouts",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tmp = yield* makeTempDir;
+        const taskCtx = path.join(tmp, "repos", "ctx");
+        const taskApp = path.join(tmp, "repos", "app");
+        const taskExcluded = path.join(tmp, "repos", "ctx", "excluded");
+        const taskRoot = path.join(tmp, "task-wt");
+        const taskCtxWt = path.join(taskRoot, "ctx");
+        const taskAppWt = path.join(taskRoot, "app");
+        const taskExcludedWt = path.join(taskCtxWt, "excluded");
+
+        for (const [repo, wt, name] of [
+          [taskCtx, taskCtxWt, "ctx"],
+          [taskApp, taskAppWt, "app"],
+          [taskExcluded, taskExcludedWt, "excluded"],
+        ] as const) {
+          yield* fileSystem.makeDirectory(path.join(repo, ".git", "objects"), { recursive: true });
+          yield* fileSystem.makeDirectory(path.join(repo, ".git", "worktrees", name), {
+            recursive: true,
+          });
+          yield* fileSystem.makeDirectory(wt, { recursive: true });
+          yield* fileSystem.writeFileString(
+            path.join(repo, ".git", "HEAD"),
+            "ref: refs/heads/main\n",
+          );
+          yield* fileSystem.writeFileString(
+            path.join(wt, ".git"),
+            `gitdir: ${path.join(repo, ".git", "worktrees", name)}\n`,
+          );
+        }
+
+        yield* Effect.gen(function* () {
+          const taskFolders = yield* TaskFolderStore.TaskFolderStore;
+          const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
+          yield* taskFolders.put({
+            root: taskRoot,
+            projectId,
+            projectRoot: taskCtx,
+            anchor: path.join(tmp, "repos"),
+            projectPath: taskCtxWt,
+            projectIsWorktree: true,
+            repositories: [{ repositoryPath: taskApp, worktreePath: taskAppWt, name: "app" }],
+          });
+          assert.deepEqual(
+            yield* workspaceFolders.forThread({ projectId, worktreePath: taskCtxWt }),
+            {
+              folders: [
+                {
+                  name: "app",
+                  path: taskAppWt,
+                  isGitRepository: true,
+                  repositoryPath: taskApp,
+                },
+                {
+                  name: "excluded",
+                  path: taskExcludedWt,
+                  isGitRepository: true,
+                  repositoryPath: taskExcluded,
+                },
+              ],
+              extraRoots: [taskAppWt],
+              vcsRoots: [path.join(taskCtx, ".git"), path.join(taskApp, ".git")],
+            },
+          );
+        }).pipe(
+          Effect.provide(
+            layerFor({
+              workspaceRoot: taskCtx,
+              trackedFolders: [
+                { name: "app", path: taskApp },
+                { name: "excluded", path: taskExcluded },
+              ],
+            }),
+          ),
+        );
+      }),
+  );
 });
